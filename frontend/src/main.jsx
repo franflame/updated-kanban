@@ -1,15 +1,15 @@
-// PATCH_VERSION_V4B: summary button alignment, compact controls, priority-first urgency sort
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5000/api';
 const priorities = ['low', 'normal', 'high', 'urgent'];
+const priorityRank = { low: 1, normal: 2, high: 3, urgent: 4 };
 const emptyForm = { title: '', description: '', due_date: '', column_id: 1, priority: 'normal' };
 
 function formatDate(dateValue) {
   if (!dateValue) return 'No due date';
-  return new Date(dateValue).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  return new Date(dateValue).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
 }
 
 function normalizeDateInput(dateValue) {
@@ -20,53 +20,37 @@ function priorityLabel(priority) {
   return String(priority || 'normal').replace(/^./, (letter) => letter.toUpperCase());
 }
 
-function priorityScore(priority) {
-  return { urgent: 4, high: 3, normal: 2, low: 1 }[priority || 'normal'] || 2;
-}
-
-function daysUntilDue(dateValue) {
-  if (!dateValue) return null;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const due = new Date(`${String(dateValue).slice(0, 10)}T00:00:00`);
-  return Math.ceil((due - today) / 86400000);
-}
-
-function inferUrgencyScore(card) {
-  let score = priorityScore(card.priority) * 2;
-  const text = `${card.title} ${card.description || ''}`.toLowerCase();
-
-  if (/block|blocked|broken|bug|fail|urgent|deadline|security|production|customer|client|login|payment|deploy|release/.test(text)) score += 3;
-  if (/review|approval|contact|confirm|follow up|meeting|group lead|handoff/.test(text)) score += 1;
-
-  const dueIn = daysUntilDue(card.due_date);
-  if (dueIn !== null) {
-    if (dueIn < 0) score += 5;
-    else if (dueIn === 0) score += 4;
-    else if (dueIn <= 2) score += 3;
-    else if (dueIn <= 7) score += 1;
-  }
-
-  return score;
-}
-
 function App() {
   const [board, setBoard] = useState([]);
   const [form, setForm] = useState(emptyForm);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [summary, setSummary] = useState(null);
+  const [standupNotes, setStandupNotes] = useState(null);
+  const [selectedTags, setSelectedTags] = useState([]);
   const [sortMode, setSortMode] = useState('manual');
-  const [smartPriority, setSmartPriority] = useState(false);
+  const [isAiNotesCollapsed, setIsAiNotesCollapsed] = useState(false);
   const [loadingBoard, setLoadingBoard] = useState(true);
   const [loadingSummary, setLoadingSummary] = useState(false);
+  const [loadingStandup, setLoadingStandup] = useState(false);
+  const [loadingTags, setLoadingTags] = useState(false);
   const [draggingCardId, setDraggingCardId] = useState(null);
   const [dragOverColumnId, setDragOverColumnId] = useState(null);
+  const [dragOverCardId, setDragOverCardId] = useState(null);
+  const [dragOverEndColumnId, setDragOverEndColumnId] = useState(null);
   const [error, setError] = useState('');
 
   const activeTaskCount = useMemo(
     () => board.flatMap((column) => column.cards).filter((card) => columnNameForCard(board, card) !== 'Done').length,
     [board]
   );
+  const allTags = useMemo(
+    () => [...new Set(board.flatMap((column) => column.cards).flatMap(normalizeCardTags))].sort(),
+    [board]
+  );
+
+  useEffect(() => {
+    setSelectedTags((current) => current.filter((tag) => allTags.includes(tag)));
+  }, [allTags]);
 
   async function fetchBoard({ showLoading = false } = {}) {
     setError('');
@@ -147,16 +131,19 @@ function App() {
     }
   }
 
-  async function moveCard(cardId, columnId) {
+  async function moveCard(cardId, columnId, targetCardId = null, placeAtEnd = false) {
     const previousBoard = board;
     setError('');
-    setBoard((current) => moveCardInBoard(current, cardId, Number(columnId)));
+    const nextBoard = moveCardInBoard(board, cardId, Number(columnId), targetCardId, placeAtEnd);
+    const destinationColumn = nextBoard.find((column) => column.id === Number(columnId));
+    const position = destinationColumn?.cards.findIndex((card) => card.id === cardId) + 1;
+    setBoard(nextBoard);
 
     try {
       const response = await fetch(`${API_BASE_URL}/cards/${cardId}/move`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ column_id: Number(columnId) })
+        body: JSON.stringify({ column_id: Number(columnId), position })
       });
       if (!response.ok) throw new Error('Could not move card');
       const savedCard = await response.json();
@@ -168,6 +155,7 @@ function App() {
   }
 
   function handleCardDragStart(event, cardId) {
+    setSortMode('manual');
     setDraggingCardId(cardId);
     event.dataTransfer.effectAllowed = 'move';
     event.dataTransfer.setData('text/plain', String(cardId));
@@ -182,6 +170,8 @@ function App() {
     setDragOverColumnId((currentColumnId) => (
       currentColumnId === columnId ? currentColumnId : columnId
     ));
+    setDragOverCardId(null);
+    setDragOverEndColumnId(null);
   }
 
   async function handleColumnDrop(event, columnId) {
@@ -189,18 +179,63 @@ function App() {
     const droppedCardId = Number(event.dataTransfer.getData('text/plain') || draggingCardId);
     setDraggingCardId(null);
     setDragOverColumnId(null);
+    setDragOverCardId(null);
+    setDragOverEndColumnId(null);
 
     if (!droppedCardId) return;
 
     const sourceColumn = board.find((column) => column.cards.some((card) => card.id === droppedCardId));
-    if (!sourceColumn || sourceColumn.id === columnId) return;
+    if (!sourceColumn) return;
 
     moveCard(droppedCardId, columnId);
+  }
+
+  function handleCardDragEnter(event, cardId, columnId) {
+    event.stopPropagation();
+    if (cardId === draggingCardId) return;
+    setDragOverColumnId(columnId);
+    setDragOverCardId(cardId);
+    setDragOverEndColumnId(null);
+  }
+
+  function handleCardDrop(event, columnId, targetCardId) {
+    event.preventDefault();
+    event.stopPropagation();
+    const droppedCardId = Number(event.dataTransfer.getData('text/plain') || draggingCardId);
+    setDraggingCardId(null);
+    setDragOverColumnId(null);
+    setDragOverCardId(null);
+    setDragOverEndColumnId(null);
+
+    if (!droppedCardId || droppedCardId === targetCardId) return;
+    moveCard(droppedCardId, columnId, targetCardId);
+  }
+
+  function handleEndDragEnter(event, columnId) {
+    event.stopPropagation();
+    setDragOverColumnId(columnId);
+    setDragOverCardId(null);
+    setDragOverEndColumnId(columnId);
+  }
+
+  function handleEndDrop(event, columnId) {
+    event.preventDefault();
+    event.stopPropagation();
+    const droppedCardId = Number(event.dataTransfer.getData('text/plain') || draggingCardId);
+    setDraggingCardId(null);
+    setDragOverColumnId(null);
+    setDragOverCardId(null);
+    setDragOverEndColumnId(null);
+
+    if (!droppedCardId) return;
+    moveCard(droppedCardId, columnId, null, true);
   }
 
   function handleDragEnd() {
     setDraggingCardId(null);
     setDragOverColumnId(null);
+    setDragOverCardId(null);
+    setDragOverEndColumnId(null);
   }
 
   async function deleteCard(cardId) {
@@ -222,21 +257,62 @@ function App() {
     setError('');
     try {
       const response = await fetch(`${API_BASE_URL}/ai/daily-summary`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ smartPriority })
+        method: 'POST'
       });
       if (!response.ok) throw new Error('Could not generate summary');
       const data = await response.json();
       setSummary(data);
-      if (smartPriority && Array.isArray(data.priorityUpdates) && data.priorityUpdates.length) {
-        setBoard((current) => applyPriorityUpdates(current, data.priorityUpdates));
-      }
     } catch (err) {
       setError(err.message);
     } finally {
       setLoadingSummary(false);
     }
+  }
+
+  async function generateStandupNotes() {
+    setLoadingStandup(true);
+    setError('');
+    try {
+      const response = await fetch(`${API_BASE_URL}/ai/standup-notes`, {
+        method: 'POST'
+      });
+      if (!response.ok) throw new Error('Could not generate standup notes');
+      setStandupNotes(await response.json());
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoadingStandup(false);
+    }
+  }
+
+  async function generateSmartTags() {
+    setLoadingTags(true);
+    setError('');
+    try {
+      const response = await fetch(`${API_BASE_URL}/ai/smart-tags`, {
+        method: 'POST'
+      });
+      if (!response.ok) throw new Error('Could not generate smart tags');
+      const data = await response.json();
+      const tagsByCardId = new Map(
+        (Array.isArray(data.tagUpdates) ? data.tagUpdates : []).map((update) => [Number(update.id), normalizeCardTags(update)])
+      );
+      setBoard((current) => current.map((column) => ({
+        ...column,
+        cards: column.cards.map((card) => ({ ...card, tags: tagsByCardId.get(card.id) || [] }))
+      })));
+      setSelectedTags([]);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoadingTags(false);
+    }
+  }
+
+  function toggleTagFilter(tag) {
+    setSelectedTags((current) => (
+      current.includes(tag) ? current.filter((item) => item !== tag) : [...current, tag]
+    ));
   }
 
   return (
@@ -248,21 +324,57 @@ function App() {
 
       {error && <section className="alert">{error}</section>}
 
-      <section className={`summary-panel compact-summary ${summary ? '' : 'summary-panel-empty'}`}>
-        <div className="summary-copy">
-          <div className="panel-heading-row">
-            <h2>Daily Summary</h2>
-            <button className="summary-button" onClick={generateSummary} disabled={loadingSummary}>
-              {loadingSummary ? 'Summarizing...' : 'Generate daily summary'}
+      <section className="ai-notes-panel">
+        <div className="ai-notes-heading">
+          <div>
+            <h2>AI Notes</h2>
+            <p>Generate a daily briefing, standup notes, or both.</p>
+          </div>
+          <div className="ai-notes-header-actions">
+            {!isAiNotesCollapsed && (
+              <div className="ai-notes-actions">
+                <button className="summary-button" onClick={generateSummary} disabled={loadingSummary}>
+                  {loadingSummary ? 'Summarizing...' : 'Generate daily summary'}
+                </button>
+                <button className="summary-button" onClick={generateStandupNotes} disabled={loadingStandup}>
+                  {loadingStandup ? 'Generating...' : 'Generate standup notes'}
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              className="collapse-button"
+              aria-expanded={!isAiNotesCollapsed}
+              aria-controls="ai-notes-content"
+              onClick={() => setIsAiNotesCollapsed((value) => !value)}
+            >
+              {isAiNotesCollapsed ? 'Show' : 'Hide'}
             </button>
           </div>
-          <p>{summary?.summary || `You have ${activeTaskCount} active task${activeTaskCount === 1 ? '' : 's'}. Generate a summary to get a daily briefing and suggested order.`}</p>
-          <div className="summary-meta-row">
-            {summary?.source && <span className="source-pill">Source: {summary.source}</span>}
-            {summary?.priorityUpdates?.length > 0 && <span className="source-pill smart">Smart Priority updated {summary.priorityUpdates.length} card{summary.priorityUpdates.length === 1 ? '' : 's'}</span>}
-          </div>
         </div>
-        {summary && <SummaryDetails summary={summary} />}
+        {!isAiNotesCollapsed && <div id="ai-notes-content" className={`ai-notes-results ${summary && standupNotes ? 'has-both' : ''}`}>
+          {summary && (
+            <section className="ai-note-result">
+              <h3>Daily Summary</h3>
+              <p>{summary.summary}</p>
+              <div className="summary-meta-row">
+                {summary.source && <span className="source-pill">Source: {summary.source}</span>}
+              </div>
+              <SummaryDetails summary={summary} />
+            </section>
+          )}
+          {standupNotes && (
+            <section className="ai-note-result">
+              <h3>Standup Notes</h3>
+              <StandupDetails notes={standupNotes} />
+            </section>
+          )}
+          {!summary && !standupNotes && (
+            <p className="ai-notes-empty">
+              You have {activeTaskCount} active task{activeTaskCount === 1 ? '' : 's'}. Choose either update when you need it.
+            </p>
+          )}
+        </div>}
       </section>
 
       <section className="controls-panel">
@@ -275,23 +387,35 @@ function App() {
           </div>
         </div>
 
-        <div className="control-group smart-priority-row">
-          <span className="control-label">
-            Smart Priority
-            <span className="info-dot" tabIndex="0" aria-label="Smart Priority information">i
-              <span className="tooltip">When enabled, priorities may be gently relabeled and reorganized as part of the daily summary.</span>
-            </span>
-          </span>
-          <label className="switch">
-            <input type="checkbox" checked={smartPriority} onChange={(event) => setSmartPriority(event.target.checked)} />
-            <span className="slider" />
-          </label>
-        </div>
-
         <div className="control-group create-control">
           <button className="secondary-button" onClick={() => setShowCreateForm((value) => !value)}>
             {showCreateForm ? 'Close card form' : 'Make a card'}
           </button>
+        </div>
+
+        <div className="smart-tags-controls">
+          <div className="smart-tags-heading">
+            <div>
+              <span className="control-label">Smart tags</span>
+              <p>Group related work and filter the board by shared themes.</p>
+            </div>
+            <button className="secondary-button" onClick={generateSmartTags} disabled={loadingTags}>
+              {loadingTags ? 'Tagging...' : 'Generate smart tags'}
+            </button>
+          </div>
+          {allTags.length > 0 && (
+            <div className="tag-filter-row" aria-label="Filter cards by tag">
+              <span className="control-label">Filter cards</span>
+              {allTags.map((tag) => (
+                <TagButton key={tag} tag={tag} active={selectedTags.includes(tag)} onClick={() => toggleTagFilter(tag)} />
+              ))}
+              {selectedTags.length > 0 && (
+                <button type="button" className="clear-filters-button" onClick={() => setSelectedTags([])}>
+                  Clear filters
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {showCreateForm && (
@@ -331,7 +455,7 @@ function App() {
       {loadingBoard ? <p className="loading">Loading board...</p> : (
         <section className="board">
           {board.map((column) => {
-            const cards = getSortedCards(column.cards, sortMode);
+            const cards = getSortedCards(filterCardsByTags(column.cards, selectedTags), sortMode);
             return (
               <article
                 className={`column ${dragOverColumnId === column.id ? 'column-drop-target' : ''}`}
@@ -345,22 +469,37 @@ function App() {
               >
                 <div className="column-header">
                   <h2>{column.name}</h2>
-                  <span>{column.cards.length}</span>
+                  <span>{selectedTags.length ? `${cards.length}/${column.cards.length}` : column.cards.length}</span>
                 </div>
                 <div className="cards">
-                  {cards.length === 0 && <p className="empty-column">No cards yet.</p>}
+                  {cards.length === 0 && <p className="empty-column">{selectedTags.length ? 'No cards match the selected tags.' : 'No cards yet.'}</p>}
                   {cards.map((card) => (
                     <TaskCard
                       key={card.id}
                       card={card}
-                      columns={board}
+                      isDone={column.name === 'Done'}
                       onUpdate={updateCard}
                       onDelete={deleteCard}
                       onDragStart={handleCardDragStart}
                       onDragEnd={handleDragEnd}
+                      onDragEnter={(event) => handleCardDragEnter(event, card.id, column.id)}
+                      onDrop={(event) => handleCardDrop(event, column.id, card.id)}
                       isDragging={draggingCardId === card.id}
+                      isDropTarget={dragOverCardId === card.id}
+                      selectedTags={selectedTags}
+                      onToggleTag={toggleTagFilter}
                     />
                   ))}
+                  {draggingCardId && (
+                    <div
+                      className={`card-drop-end ${dragOverEndColumnId === column.id ? 'active' : ''}`}
+                      onDragOver={(event) => handleColumnDragOver(event, column.id)}
+                      onDragEnter={(event) => handleEndDragEnter(event, column.id)}
+                      onDrop={(event) => handleEndDrop(event, column.id)}
+                    >
+                      Drop at end
+                    </div>
+                  )}
                 </div>
               </article>
             );
@@ -387,14 +526,65 @@ function SummaryDetails({ summary }) {
   );
 }
 
-function TaskCard({ card, columns, onUpdate, onDelete, onDragStart, onDragEnd, isDragging }) {
+function StandupDetails({ notes }) {
+  return (
+    <>
+      <div className="standup-grid">
+        <StandupSection title="Completed" items={notes.completed} emptyText="No completed work listed." />
+        <StandupSection title="In Progress" items={notes.inProgress} emptyText="No active work listed." />
+        <StandupSection title="Blockers" items={notes.blockers} emptyText="No clear blockers." />
+      </div>
+      {notes.source && <span className="source-pill">Source: {notes.source}</span>}
+    </>
+  );
+}
+
+function StandupSection({ title, items, emptyText }) {
+  const notes = Array.isArray(items) ? items : [];
+  return (
+    <div className="standup-section">
+      <h3>{title}</h3>
+      {notes.length ? (
+        <ul>
+          {notes.map((note, index) => <li key={`${note}-${index}`}>{note}</li>)}
+        </ul>
+      ) : (
+        <p>{emptyText}</p>
+      )}
+    </div>
+  );
+}
+
+function TagButton({ tag, active, onClick }) {
+  return (
+    <button type="button" className={`tag-button ${active ? 'active' : ''}`} aria-pressed={active} onClick={onClick}>
+      {tag}
+    </button>
+  );
+}
+
+function TaskCard({ card, isDone, onUpdate, onDelete, onDragStart, onDragEnd, onDragEnter, onDrop, isDragging, isDropTarget, selectedTags, onToggleTag }) {
   const [isEditing, setIsEditing] = useState(false);
+  const [showActions, setShowActions] = useState(false);
   const [draft, setDraft] = useState(cardToDraft(card));
-  const urgencyClass = `priority-${card.priority || 'normal'}`;
+  const actionsRef = useRef(null);
+  const priorityClass = `priority-${card.priority || 'normal'}`;
+  const tags = normalizeCardTags(card);
 
   useEffect(() => {
     if (!isEditing) setDraft(cardToDraft(card));
   }, [card, isEditing]);
+
+  useEffect(() => {
+    if (!showActions) return undefined;
+
+    function closeActions(event) {
+      if (!actionsRef.current?.contains(event.target)) setShowActions(false);
+    }
+
+    document.addEventListener('pointerdown', closeActions);
+    return () => document.removeEventListener('pointerdown', closeActions);
+  }, [showActions]);
 
   async function saveInlineEdit(event) {
     event.preventDefault();
@@ -402,18 +592,20 @@ function TaskCard({ card, columns, onUpdate, onDelete, onDragStart, onDragEnd, i
       title: draft.title,
       description: draft.description,
       priority: draft.priority,
-      due_date: draft.due_date || null,
-      column_id: Number(draft.column_id)
+      due_date: draft.due_date || null
     });
     setIsEditing(false);
   }
 
   return (
     <article
-      className={`task-card ${urgencyClass} ${isDragging ? 'dragging' : ''} ${isEditing ? 'task-card-editing' : ''}`}
+      className={`task-card ${priorityClass} ${isDone ? 'task-card-done' : ''} ${isDragging ? 'dragging' : ''} ${isDropTarget ? 'card-drop-target' : ''} ${isEditing ? 'task-card-editing' : ''}`}
       draggable={!isEditing}
       onDragStart={(event) => onDragStart(event, card.id)}
       onDragEnd={onDragEnd}
+      onDragOver={(event) => event.preventDefault()}
+      onDragEnter={onDragEnter}
+      onDrop={onDrop}
     >
       {isEditing ? (
         <form className="inline-edit-form" onSubmit={saveInlineEdit}>
@@ -430,12 +622,6 @@ function TaskCard({ card, columns, onUpdate, onDelete, onDragStart, onDragEnd, i
               Due date
               <input type="date" value={draft.due_date} onChange={(event) => setDraft({ ...draft, due_date: event.target.value })} />
             </label>
-            <label>
-              Status
-              <select value={draft.column_id} onChange={(event) => setDraft({ ...draft, column_id: Number(event.target.value) })}>
-                {columns.map((column) => <option key={column.id} value={column.id}>{column.name}</option>)}
-              </select>
-            </label>
           </div>
           <div className="card-actions inline-actions">
             <button type="submit">Save</button>
@@ -450,9 +636,38 @@ function TaskCard({ card, columns, onUpdate, onDelete, onDragStart, onDragEnd, i
           </div>
           <h3>{card.title}</h3>
           <p>{card.description || 'No description provided.'}</p>
-          <div className="card-actions">
-            <button type="button" onClick={() => setIsEditing(true)}>Edit</button>
-            <button type="button" className="danger" onClick={() => onDelete(card.id)}>Delete</button>
+          {tags.length > 0 && (
+            <div className="card-tags" aria-label={`Tags for ${card.title}`}>
+              {tags.map((tag) => (
+                <TagButton key={tag} tag={tag} active={selectedTags.includes(tag)} onClick={() => onToggleTag(tag)} />
+              ))}
+            </div>
+          )}
+          <div className="card-menu" ref={actionsRef}>
+            <button
+              type="button"
+              className="card-menu-trigger"
+              aria-label={`Actions for ${card.title}`}
+              aria-expanded={showActions}
+              onClick={() => setShowActions((value) => !value)}
+            >
+              ...
+            </button>
+            {showActions && (
+              <div className="card-menu-popover">
+                <button type="button" onClick={() => { setShowActions(false); setIsEditing(true); }}>Edit</button>
+                <button
+                  type="button"
+                  className="danger"
+                  onClick={() => {
+                    setShowActions(false);
+                    if (window.confirm(`Delete "${card.title}"?`)) onDelete(card.id);
+                  }}
+                >
+                  Delete
+                </button>
+              </div>
+            )}
           </div>
         </>
       )}
@@ -465,19 +680,30 @@ function cardToDraft(card) {
     title: card.title || '',
     description: card.description || '',
     priority: card.priority || 'normal',
-    due_date: normalizeDateInput(card.due_date),
-    column_id: card.column_id
+    due_date: normalizeDateInput(card.due_date)
   };
+}
+
+function normalizeCardTags(card) {
+  let tags = card?.tags;
+  if (typeof tags === 'string') {
+    try {
+      tags = JSON.parse(tags);
+    } catch {
+      tags = [];
+    }
+  }
+  return Array.isArray(tags) ? tags.filter((tag) => typeof tag === 'string' && tag) : [];
+}
+
+function filterCardsByTags(cards, selectedTags) {
+  if (!selectedTags.length) return cards;
+  return cards.filter((card) => normalizeCardTags(card).some((tag) => selectedTags.includes(tag)));
 }
 
 function getSortedCards(cards, sortMode) {
   if (sortMode === 'urgency') {
-    return [...cards].sort((a, b) => {
-      const priorityDelta = priorityScore(b.priority) - priorityScore(a.priority);
-      if (priorityDelta !== 0) return priorityDelta;
-
-      return compareByDueDate(a, b);
-    });
+    return [...cards].sort(compareByUrgency);
   }
 
   if (sortMode === 'dueDate') {
@@ -487,12 +713,9 @@ function getSortedCards(cards, sortMode) {
   return cards;
 }
 
-function inferTextUrgencyScore(card) {
-  const text = `${card.title} ${card.description || ''}`.toLowerCase();
-  let score = 0;
-  if (/block|blocked|broken|bug|fail|urgent|deadline|security|production|customer|client|login|payment|deploy|release/.test(text)) score += 2;
-  if (/review|approval|contact|confirm|follow up|meeting|group lead|handoff/.test(text)) score += 1;
-  return score;
+function compareByUrgency(a, b) {
+  const priorityDelta = (priorityRank[b.priority] || priorityRank.normal) - (priorityRank[a.priority] || priorityRank.normal);
+  return priorityDelta || compareByDueDate(a, b);
 }
 
 function compareByDueDate(a, b) {
@@ -525,7 +748,7 @@ function removeCardFromBoard(board, cardId) {
   return board.map((column) => ({ ...column, cards: column.cards.filter((card) => card.id !== cardId) }));
 }
 
-function moveCardInBoard(board, cardId, columnId) {
+function moveCardInBoard(board, cardId, columnId, targetCardId = null, placeAtEnd = false) {
   let movedCard = null;
   const withoutCard = board.map((column) => {
     const remaining = [];
@@ -539,17 +762,18 @@ function moveCardInBoard(board, cardId, columnId) {
   if (!movedCard) return board;
   return withoutCard.map((column) => (
     column.id === columnId
-      ? { ...column, cards: [movedCard, ...column.cards] }
+      ? { ...column, cards: insertCard(column.cards, movedCard, targetCardId, placeAtEnd) }
       : column
   ));
 }
 
-function applyPriorityUpdates(board, priorityUpdates) {
-  const updateMap = new Map(priorityUpdates.map((update) => [Number(update.id), update.priority]));
-  return board.map((column) => ({
-    ...column,
-    cards: column.cards.map((card) => updateMap.has(card.id) ? { ...card, priority: updateMap.get(card.id) } : card)
-  }));
+function insertCard(cards, movedCard, targetCardId, placeAtEnd) {
+  const insertionIndex = placeAtEnd
+    ? cards.length
+    : Math.max(0, cards.findIndex((card) => card.id === targetCardId));
+  const nextCards = [...cards];
+  nextCards.splice(insertionIndex, 0, movedCard);
+  return nextCards.map((card, index) => ({ ...card, position: index + 1 }));
 }
 
 createRoot(document.getElementById('root')).render(<App />);

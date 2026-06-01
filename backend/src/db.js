@@ -16,3 +16,17 @@ export const pool = mysql.createPool({
   connectionLimit: 10,
   namedPlaceholders: true
 });
+
+export async function ensureSchema() {
+  const [[column]] = await pool.query(`
+    SELECT COLUMN_NAME
+    FROM INFORMATION_SCHEMA.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME = 'cards'
+      AND COLUMN_NAME = 'tags'
+  `);
+
+  if (!column) {
+    await pool.query('ALTER TABLE cards ADD COLUMN tags JSON NULL AFTER priority');
+  }
+}

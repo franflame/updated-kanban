@@ -2,45 +2,16 @@ import { Router } from 'express';
 import { pool } from '../db.js';
 
 const router = Router();
-const allowedPriorities = new Set(['low', 'normal', 'high', 'urgent']);
-const priorityRank = { low: 1, normal: 2, high: 3, urgent: 4 };
+const AI_TIMEOUT_MS = 5000;
 
 function formatDate(value) {
   if (!value) return null;
   return new Date(value).toISOString().slice(0, 10);
 }
 
-function urgencyScore(task) {
-  let score = (priorityRank[task.priority] || 2) * 2;
-  const text = `${task.title} ${task.description}`.toLowerCase();
-
-  if (/block|broken|bug|fail|urgent|deadline|security|production|customer|client|login|payment|deploy|release/.test(text)) score += 3;
-  if (/review|contact|confirm|follow up|meeting|approval/.test(text)) score += 1;
-
-  if (task.dueDate) {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const due = new Date(`${task.dueDate}T00:00:00`);
-    const daysUntilDue = Math.ceil((due - today) / 86400000);
-
-    if (daysUntilDue < 0) score += 5;
-    else if (daysUntilDue === 0) score += 4;
-    else if (daysUntilDue <= 2) score += 3;
-    else if (daysUntilDue <= 7) score += 1;
-  }
-
-  if (task.status === 'In Progress') score += 1;
-  if (task.status === 'Done') score -= 10;
-
-  return score;
-}
-
 function localFallbackSummary(tasks) {
-  const activeTasks = tasks.filter((task) => task.status !== 'Done');
-  const suggestedOrder = [...activeTasks]
+  const suggestedOrder = [...tasks]
     .sort((a, b) => {
-      const urgencyDelta = urgencyScore(b) - urgencyScore(a);
-      if (urgencyDelta !== 0) return urgencyDelta;
       if (a.dueDate && b.dueDate) return new Date(a.dueDate) - new Date(b.dueDate);
       if (a.dueDate) return -1;
       if (b.dueDate) return 1;
@@ -50,16 +21,74 @@ function localFallbackSummary(tasks) {
     .map((task) => task.title);
 
   const topTask = suggestedOrder[0];
-  const activeStatuses = [...new Set(activeTasks.map((task) => task.status))].join(', ');
+  const activeStatuses = [...new Set(tasks.map((task) => task.status))].join(', ');
 
   return {
     source: 'local-fallback',
-    summary: activeTasks.length
-      ? `Your day is mainly about moving ${activeTasks.length} active task${activeTasks.length === 1 ? '' : 's'} forward across ${activeStatuses}. Start with ${topTask || 'the clearest blocker'}, then use due dates, priority, and dependencies to decide what can wait.`
+    summary: tasks.length
+      ? `You have ${tasks.length} active task${tasks.length === 1 ? '' : 's'} across ${activeStatuses}. Start with ${topTask || 'the next task'}, then use due dates and dependencies to decide what can wait.`
       : 'There are no active tasks outside Done. You are clear for now.',
-    suggestedOrder,
-    priorityUpdates: []
+    suggestedOrder
   };
+}
+
+function localFallbackStandup(tasks) {
+  const toStandupLine = (lead, task) => {
+    const description = task.description.replace(/\s+/g, ' ').trim().replace(/[.!?]+$/, '');
+    const detail = description.length > 72
+      ? `${description.slice(0, 72).replace(/\s+\S*$/, '')}...`
+      : description;
+    const punctuation = detail.endsWith('...') ? '' : '.';
+    return `${lead} ${task.title}${detail ? `: ${detail}` : ''}${punctuation}`;
+  };
+  const done = tasks
+    .filter((task) => task.status === 'Done')
+    .slice(0, 4)
+    .map((task) => toStandupLine('We completed', task));
+  const inProgress = tasks
+    .filter((task) => task.status === 'In Progress')
+    .slice(0, 4)
+    .map((task) => toStandupLine("We're working on", task));
+  const nextUp = tasks
+    .filter((task) => task.status === 'To Do')
+    .slice(0, 3)
+    .map((task) => toStandupLine("Next, we'll work on", task));
+
+  return {
+    source: 'local-fallback',
+    completed: done.length ? done : ['No recently completed tasks are shown on the board.'],
+    inProgress: [...inProgress, ...nextUp].slice(0, 5),
+    blockers: []
+  };
+}
+
+function localFallbackTags(tasks) {
+  const tagRules = [
+    ['ai', /\bai\b|gemini|summary|standup|smart tag|fallback/i],
+    ['backend', /backend|api|endpoint|route|server|payload/i],
+    ['database', /database|mysql|seed|backup|restore/i],
+    ['docker', /docker|container|environment|compose/i],
+    ['documentation', /document|readme|notes|checklist|script/i],
+    ['payments', /payment|checkout/i],
+    ['testing', /test|verify|validate|smoke|review/i],
+    ['ux', /styling|layout|responsive|mobile|focus|keyboard|accessibility|empty state|overflow/i]
+  ];
+  const matchingTags = new Map(tasks.map((task) => {
+    const text = `${task.title} ${task.description}`;
+    return [task.id, tagRules.filter(([, pattern]) => pattern.test(text)).map(([tag]) => tag)];
+  }));
+  const tagCounts = new Map();
+
+  for (const tags of matchingTags.values()) {
+    for (const tag of tags) tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+  }
+
+  return tasks
+    .map((task) => ({
+      id: task.id,
+      tags: matchingTags.get(task.id).filter((tag) => tagCounts.get(tag) > 1).slice(0, 3)
+    }))
+    .filter((update) => update.tags.length);
 }
 
 function cleanJsonText(text) {
@@ -70,41 +99,60 @@ function cleanJsonText(text) {
     .trim();
 }
 
-function buildPrompt(tasks, smartPriority) {
-  const smartPriorityInstructions = smartPriority
-    ? `
-Smart Priority is ON.
-You MAY recommend priorityUpdates, but be conservative and only change a card's priority when the title, description, due date, or status clearly suggests the current priority is misleading.
-Do not change priorities merely to make the order look neater.
-Prefer zero, one, or two changes. Do not recommend more than three changes unless the board is clearly mislabeled.
-Each priority update must use the card id and one of: low, normal, high, urgent.`
-    : `
-Smart Priority is OFF.
-Do not relabel or reorganize priorities. Return priorityUpdates as an empty array.`;
-
-  return `
-You are a thoughtful productivity assistant reviewing a Kanban board.
-
-Return ONLY valid JSON with exactly these keys:
-- summary: string, 2 to 4 natural sentences
-- suggestedOrder: array of task titles, ordered from most important to least important for today
-- priorityUpdates: array of objects with keys id, priority, and reason
-
-Write the summary as an intelligent daily briefing, not as a list recap.
-Infer what matters from the task titles, descriptions, due dates, current user-set priority, dependencies, risk, and current status.
-Do not merely repeat every task name or read off every card.
-Do not mention hidden implementation details.
-Do not include markdown or text outside the JSON.
-${smartPriorityInstructions}
-
-Kanban tasks:
-${JSON.stringify(tasks, null, 2)}
-`;
+function cleanString(value, maxLength) {
+  return typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
 }
 
-async function callGemini(tasks, smartPriority) {
+function cleanStringArray(value, { maxItems, maxLength }) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item) => cleanString(item, maxLength))
+    .filter(Boolean)
+    .slice(0, maxItems);
+}
+
+function sanitizeSummary(summary) {
+  const text = cleanString(summary?.summary, 1200);
+  if (!text || !Array.isArray(summary.suggestedOrder)) throw new Error('Gemini returned an invalid summary');
+
+  return {
+    source: summary.source,
+    summary: text,
+    suggestedOrder: cleanStringArray(summary.suggestedOrder, { maxItems: 20, maxLength: 255 })
+  };
+}
+
+function sanitizeStandup(notes) {
+  if (![notes?.completed, notes?.inProgress, notes?.blockers].every(Array.isArray)) {
+    throw new Error('Gemini returned invalid standup notes');
+  }
+
+  return {
+    source: notes.source,
+    completed: cleanStringArray(notes.completed, { maxItems: 4, maxLength: 180 }),
+    inProgress: cleanStringArray(notes.inProgress, { maxItems: 5, maxLength: 180 }),
+    blockers: cleanStringArray(notes.blockers, { maxItems: 3, maxLength: 180 })
+  };
+}
+
+function buildSummaryPrompt(tasks) {
+  const promptTasks = tasks.map(({ title, description, dueDate, status }) => ({ title, description, dueDate, status }));
+  return `Summarize today's active Kanban tasks in 2-3 sentences and suggest an order of work. Return only JSON with keys "summary" and "suggestedOrder". Use task titles, descriptions, due dates, and statuses.\nTasks: ${JSON.stringify(promptTasks)}`;
+}
+
+function buildStandupPrompt(tasks) {
+  const promptTasks = tasks.map(({ title, description, dueDate, status }) => ({ title, description, dueDate, status }));
+  return `Write brief, natural spoken standup notes from this Kanban board. Return only JSON with keys "completed", "inProgress", and "blockers". Each value must be an array of short strings. Make each string one conversational sentence of at most 22 words, not just a task title. Add one useful concrete detail from the description when available. Mention a due date only when it adds useful context. Do not invent progress or blockers. Use Done tasks for completed, In Progress and To Do tasks for inProgress, and include blockers only when clearly supported by the task text. Return at most four completed items, five inProgress items, and three blockers. Keep the full response brief.\nTasks: ${JSON.stringify(promptTasks)}`;
+}
+
+function buildSmartTagsPrompt(tasks) {
+  const promptTasks = tasks.map(({ id, title, description, status }) => ({ id, title, description, status }));
+  return `Suggest useful shared tags for these Kanban cards. Return only JSON with key "tagUpdates", an array of objects with keys "id" and "tags". Tags must be short lowercase labels. Add zero to three tags per card. Prefer reusable themes that connect multiple cards, omit weak or one-off tags, and omit cards that need no tags. Do not invent details.\nTasks: ${JSON.stringify(promptTasks)}`;
+}
+
+async function callGemini(tasks, buildPrompt, { maxOutputTokens = 256 } = {}) {
   const apiKey = process.env.AI_API_KEY;
-  const model = process.env.AI_MODEL || 'gemini-2.5-flash';
+  const model = process.env.AI_MODEL || 'gemini-2.5-flash-lite';
 
   if (!apiKey) return null;
 
@@ -113,22 +161,25 @@ async function callGemini(tasks, smartPriority) {
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(AI_TIMEOUT_MS),
     body: JSON.stringify({
       contents: [
         {
           role: 'user',
-          parts: [{ text: buildPrompt(tasks, smartPriority) }]
+          parts: [{ text: buildPrompt(tasks) }]
         }
       ],
       generationConfig: {
-        temperature: 0.42,
-        responseMimeType: 'application/json'
+        temperature: 0.2,
+        maxOutputTokens,
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingBudget: 0 }
       }
     })
   });
 
   if (!response.ok) {
-    const text = await response.text();
+    const text = (await response.text()).slice(0, 500);
     throw new Error(`Gemini error: ${response.status} ${text}`);
   }
 
@@ -142,76 +193,140 @@ async function callGemini(tasks, smartPriority) {
   };
 }
 
-async function callAiProvider(tasks, smartPriority) {
+async function callAiProvider(tasks, buildPrompt, options) {
   const provider = process.env.AI_PROVIDER || 'gemini';
-  if (provider === 'gemini') return callGemini(tasks, smartPriority);
+  if (provider === 'gemini') return callGemini(tasks, buildPrompt, options);
   return null;
 }
 
-function sanitizePriorityUpdates(rawUpdates, tasks, smartPriority) {
-  if (!smartPriority || !Array.isArray(rawUpdates)) return [];
+function normalizeTag(value) {
+  return String(value || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9 -]/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 24);
+}
 
-  const tasksById = new Map(tasks.map((task) => [Number(task.id), task]));
+function sanitizeTagUpdates(rawUpdates, tasks) {
+  if (!Array.isArray(rawUpdates)) return [];
+
+  const taskIds = new Set(tasks.map((task) => Number(task.id)));
   const updates = [];
 
   for (const rawUpdate of rawUpdates) {
     const id = Number(rawUpdate?.id);
-    const priority = String(rawUpdate?.priority || '').toLowerCase();
-    const task = tasksById.get(id);
+    if (!taskIds.has(id) || !Array.isArray(rawUpdate.tags)) continue;
 
-    if (!task || task.status === 'Done') continue;
-    if (!allowedPriorities.has(priority)) continue;
-    if (priority === task.priority) continue;
-
-    updates.push({
-      id,
-      title: task.title,
-      previousPriority: task.priority,
-      priority,
-      reason: String(rawUpdate?.reason || '').slice(0, 180)
-    });
+    const tags = [...new Set(rawUpdate.tags.map(normalizeTag).filter(Boolean))].slice(0, 3);
+    if (tags.length) updates.push({ id, tags });
   }
 
-  return updates.slice(0, 3);
-}
-
-async function applyPriorityUpdates(priorityUpdates) {
-  for (const update of priorityUpdates) {
-    await pool.query('UPDATE cards SET priority = ? WHERE id = ?', [update.priority, update.id]);
+  const tagCounts = new Map();
+  for (const update of updates) {
+    for (const tag of update.tags) tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
   }
+
+  return updates
+    .map((update) => ({ ...update, tags: update.tags.filter((tag) => tagCounts.get(tag) > 1) }))
+    .filter((update) => update.tags.length);
 }
 
-router.post('/daily-summary', async (req, res, next) => {
+async function replaceCardTags(tagUpdates) {
+  const connection = await pool.getConnection();
+
   try {
-    const smartPriority = Boolean(req.body?.smartPriority);
-    const [rows] = await pool.query(`
-      SELECT cards.id, cards.title, cards.description, cards.priority, cards.due_date, columns_table.name AS status
+    await connection.beginTransaction();
+    await connection.query('UPDATE cards SET tags = NULL');
+    for (const update of tagUpdates) {
+      await connection.query('UPDATE cards SET tags = ? WHERE id = ?', [JSON.stringify(update.tags), update.id]);
+    }
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
+async function loadTasks({ includeDone = false } = {}) {
+  const [rows] = await pool.query(`
+      SELECT cards.id, cards.title, cards.description, cards.due_date, columns_table.name AS status
       FROM cards
       JOIN columns_table ON columns_table.id = cards.column_id
+      ${includeDone ? '' : "WHERE columns_table.name <> 'Done'"}
       ORDER BY columns_table.position ASC, cards.position ASC, cards.created_at ASC
     `);
 
-    const tasks = rows.map((row) => ({
-      id: row.id,
-      title: row.title,
-      description: row.description || '',
-      priority: row.priority || 'normal',
-      dueDate: formatDate(row.due_date),
-      status: row.status
-    }));
+  return rows.map((row) => ({
+    id: row.id,
+    title: row.title,
+    description: String(row.description || '').slice(0, 240),
+    dueDate: formatDate(row.due_date),
+    status: row.status
+  }));
+}
+
+router.post('/daily-summary', async (_req, res, next) => {
+  try {
+    const tasks = await loadTasks();
 
     try {
-      const aiSummary = await callAiProvider(tasks, smartPriority);
-      if (aiSummary) {
-        const priorityUpdates = sanitizePriorityUpdates(aiSummary.priorityUpdates, tasks, smartPriority);
-        if (priorityUpdates.length) await applyPriorityUpdates(priorityUpdates);
-        return res.json({ ...aiSummary, priorityUpdates });
-      }
+      const aiSummary = tasks.length ? await callAiProvider(tasks, buildSummaryPrompt) : null;
+      if (aiSummary) return res.json(sanitizeSummary(aiSummary));
     } catch (aiError) {
       console.warn('Falling back to local summary:', aiError.message);
     }
 
     res.json(localFallbackSummary(tasks));
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/standup-notes', async (_req, res, next) => {
+  try {
+    const tasks = await loadTasks({ includeDone: true });
+
+    try {
+      const standupNotes = tasks.length
+        ? await callAiProvider(tasks, buildStandupPrompt, { maxOutputTokens: 384 })
+        : null;
+      if (standupNotes) return res.json(sanitizeStandup(standupNotes));
+    } catch (aiError) {
+      console.warn('Falling back to local standup notes:', aiError.message);
+    }
+
+    res.json(localFallbackStandup(tasks));
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/smart-tags', async (_req, res, next) => {
+  try {
+    const tasks = await loadTasks({ includeDone: true });
+    let source = 'local-fallback';
+    let tagUpdates;
+
+    try {
+      const aiTags = tasks.length
+        ? await callAiProvider(tasks, buildSmartTagsPrompt, { maxOutputTokens: 1024 })
+        : null;
+      if (aiTags) {
+        source = aiTags.source;
+        tagUpdates = sanitizeTagUpdates(aiTags.tagUpdates, tasks);
+      }
+    } catch (aiError) {
+      console.warn('Falling back to local smart tags:', aiError.message);
+    }
+
+    tagUpdates ??= localFallbackTags(tasks);
+    await replaceCardTags(tagUpdates);
+    res.json({ source, tagUpdates });
   } catch (error) {
     next(error);
   }

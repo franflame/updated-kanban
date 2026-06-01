@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS cards (
   title VARCHAR(255) NOT NULL,
   description TEXT,
   priority ENUM('low', 'normal', 'high', 'urgent') NOT NULL DEFAULT 'normal',
+  tags JSON NULL,
   due_date DATE NULL,
   position INT NOT NULL DEFAULT 0,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -62,3 +63,43 @@ WHERE NOT EXISTS (SELECT 1 FROM cards WHERE title = 'Create base Docker setup');
 INSERT INTO cards (column_id, title, description, priority, due_date, position)
 SELECT 3, 'Connect Gemini API', 'Backend can call Gemini and fall back to a local summary when no API key is configured.', 'normal', CURDATE(), 2
 WHERE NOT EXISTS (SELECT 1 FROM cards WHERE title = 'Connect Gemini API');
+
+INSERT INTO cards (column_id, title, description, priority, due_date, position)
+SELECT 1, 'Audit checkout error analytics', 'Review failed checkout events, confirm the payment error payloads, and add missing analytics so support can trace customer issues.', 'high', DATE_ADD(CURDATE(), INTERVAL 2 DAY), 6
+WHERE NOT EXISTS (SELECT 1 FROM cards WHERE title = 'Audit checkout error analytics');
+
+INSERT INTO cards (column_id, title, description, priority, due_date, position)
+SELECT 1, 'Add keyboard focus states', 'Improve keyboard navigation and visible focus styles across card actions, filters, and the create-card form.', 'normal', DATE_ADD(CURDATE(), INTERVAL 5 DAY), 7
+WHERE NOT EXISTS (SELECT 1 FROM cards WHERE title = 'Add keyboard focus states');
+
+INSERT INTO cards (column_id, title, description, priority, due_date, position)
+SELECT 1, 'Write API route tests', 'Cover card creation, persisted drag ordering, and AI fallback responses with focused backend integration tests.', 'normal', DATE_ADD(CURDATE(), INTERVAL 4 DAY), 8
+WHERE NOT EXISTS (SELECT 1 FROM cards WHERE title = 'Write API route tests');
+
+INSERT INTO cards (column_id, title, description, priority, due_date, position)
+SELECT 2, 'Verify mobile board layout', 'Check the responsive board layout on narrow screens and fix any card text, filter, or action-menu overflow.', 'normal', DATE_ADD(CURDATE(), INTERVAL 3 DAY), 4
+WHERE NOT EXISTS (SELECT 1 FROM cards WHERE title = 'Verify mobile board layout');
+
+INSERT INTO cards (column_id, title, description, priority, due_date, position)
+SELECT 1, 'Add database backup notes', 'Document a lightweight MySQL backup and restore workflow for the local Docker environment.', 'low', NULL, 9
+WHERE NOT EXISTS (SELECT 1 FROM cards WHERE title = 'Add database backup notes');
+
+INSERT INTO cards (column_id, title, description, priority, due_date, position)
+SELECT 2, 'Review authentication role permissions', 'Verify that login roles reach the correct dashboard and confirm restricted actions remain protected.', 'high', DATE_ADD(CURDATE(), INTERVAL 1 DAY), 5
+WHERE NOT EXISTS (SELECT 1 FROM cards WHERE title = 'Review authentication role permissions');
+
+INSERT INTO cards (column_id, title, description, priority, due_date, position)
+SELECT 1, 'Create release checklist', 'Capture the demo release steps, including Docker startup, smoke checks, accessibility review, and rollback notes.', 'normal', DATE_ADD(CURDATE(), INTERVAL 6 DAY), 10
+WHERE NOT EXISTS (SELECT 1 FROM cards WHERE title = 'Create release checklist');
+
+INSERT INTO cards (column_id, title, description, priority, due_date, position)
+SELECT 1, 'Add card filtering empty state', 'Show a clear message when active tag filters hide every card in a column and provide a quick reset path.', 'normal', DATE_ADD(CURDATE(), INTERVAL 5 DAY), 11
+WHERE NOT EXISTS (SELECT 1 FROM cards WHERE title = 'Add card filtering empty state');
+
+INSERT INTO cards (column_id, title, description, priority, due_date, position)
+SELECT 3, 'Validate Docker environment setup', 'Confirm the frontend, backend, and MySQL services start cleanly from environment-based configuration.', 'normal', DATE_SUB(CURDATE(), INTERVAL 1 DAY), 3
+WHERE NOT EXISTS (SELECT 1 FROM cards WHERE title = 'Validate Docker environment setup');
+
+INSERT INTO cards (column_id, title, description, priority, due_date, position)
+SELECT 3, 'Document AI fallback behavior', 'Explain how summaries, standup notes, and smart tags remain available when Gemini is unavailable or rate limited.', 'normal', CURDATE(), 4
+WHERE NOT EXISTS (SELECT 1 FROM cards WHERE title = 'Document AI fallback behavior');

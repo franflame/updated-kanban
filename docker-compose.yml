@@ -31,9 +31,9 @@ services:
       DB_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
       DB_NAME: ${MYSQL_DATABASE:?Set MYSQL_DATABASE in .env}
       AI_API_KEY: ${AI_API_KEY:-}
-      AI_MODEL: ${AI_MODEL:-gemini-2.5-flash}
+      AI_MODEL: ${AI_MODEL:-gemini-2.5-flash-lite}
       AI_PROVIDER: ${AI_PROVIDER:-gemini}
-      AI_API_URL: ${AI_API_URL:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
     ports:
       - "5000:5000"
     depends_on:
